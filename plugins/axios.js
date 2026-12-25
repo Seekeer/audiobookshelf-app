@@ -1,44 +1,4 @@
-export default function ({ $axios, store, $db }) {
-  // Track if we're currently refreshing to prevent multiple refresh attempts
-  let isRefreshing = false
-  let failedQueue = []
-
-  const processQueue = (error, token = null) => {
-    failedQueue.forEach(({ resolve, reject }) => {
-      if (error) {
-        reject(error)
-      } else {
-        resolve(token)
-      }
-    })
-    failedQueue = []
-  }
-
-  /**
-   * Handles the case when token refresh fails
-   * @param {string} [serverConnectionConfigId]
-   * @returns {Promise} - Promise that resolves when logout is complete
-   */
-  const handleRefreshFailure = async (serverConnectionConfigId) => {
-    try {
-      console.log('[axios] Handling refresh failure - logging out user')
-
-      // Clear store
-      await store.dispatch('user/logout')
-
-      if (serverConnectionConfigId) {
-        // Clear refresh token for server connection config
-        await $db.clearRefreshToken(serverConnectionConfigId)
-      }
-
-      if (window.location.pathname !== '/connect') {
-        window.location.href = '/connect?error=refreshTokenFailed&serverConnectionConfigId=' + serverConnectionConfigId
-      }
-    } catch (error) {
-      console.error('[axios] Failed to handle refresh failure:', error)
-    }
-  }
-
+export default function ({ $axios, store }) {
   $axios.onRequest((config) => {
     console.log('[Axios] Making request to ' + config.url)
     if (config.url.startsWith('http:') || config.url.startsWith('https:') || config.url.startsWith('capacitor:')) {
@@ -68,64 +28,17 @@ export default function ({ $axios, store, $db }) {
 
     // Handle 401 Unauthorized (token expired)
     if (code === 401 && !originalRequest._retry) {
-      // Skip refresh for auth endpoints to prevent infinite loops
-      if (originalRequest.url.endsWith('/auth/refresh') || originalRequest.url.endsWith('/login')) {
-        await handleRefreshFailure(store.getters['user/getServerConnectionConfigId'])
-        return Promise.reject(error)
-      }
-
-      if (isRefreshing) {
-        // If already refreshing, queue this request
-        return new Promise((resolve, reject) => {
-          failedQueue.push({ resolve, reject })
-        })
-          .then((token) => {
-            if (!originalRequest.headers) {
-              originalRequest.headers = {}
-            }
-            originalRequest.headers['Authorization'] = `Bearer ${token}`
-            return $axios(originalRequest)
-          })
-          .catch((err) => {
-            return Promise.reject(err)
-          })
-      }
-
       originalRequest._retry = true
-      isRefreshing = true
 
-      try {
-        // Attempt to refresh the token
-        // Updates store if successful, otherwise clears store and throw error
-        const newAccessToken = await store.dispatch('user/refreshToken')
-        if (!newAccessToken) {
-          console.error('No new access token received')
-          return Promise.reject(error)
-        }
+      // Shared by all requests that fail while refreshing. Logs the user out if the refresh token was rejected
+      const newAccessToken = await store.dispatch('user/refreshToken')
 
-        // Update the original request with new token
-        if (!originalRequest.headers) {
-          originalRequest.headers = {}
-        }
-        originalRequest.headers['Authorization'] = `Bearer ${newAccessToken}`
-
-        // Process any queued requests
-        processQueue(null, newAccessToken)
-
-        // Retry the original request
-        return $axios(originalRequest)
-      } catch (refreshError) {
-        console.error('Token refresh failed:', refreshError)
-
-        // Process queued requests with error
-        processQueue(refreshError, null)
-
-        await handleRefreshFailure(store.getters['user/getServerConnectionConfigId'])
-
-        return Promise.reject(refreshError)
-      } finally {
-        isRefreshing = false
+      // Retry the original request with the new token
+      if (!originalRequest.headers) {
+        originalRequest.headers = {}
       }
+      originalRequest.headers['Authorization'] = `Bearer ${newAccessToken}`
+      return $axios(originalRequest)
     }
 
     return Promise.reject(error)

@@ -113,6 +113,7 @@ export default {
       },
       password: null,
       error: null,
+      isLoginRequired: false,
       showForm: false,
       showAddCustomHeaders: false,
       authMethods: [],
@@ -470,6 +471,10 @@ export default {
       if (payload) {
         // Will NOT include access token and refresh token
         this.setUserAndConnection(payload)
+      } else if (!this.isLoginRequired) {
+        // Session is still valid (e.g. server is restarting) so keep the server list to try again instead of asking for the password
+        this.showForm = false
+        this.showAuth = false
       } else {
         let error = this.error
         if (await this.submit(true)) {
@@ -905,8 +910,10 @@ export default {
       this.$router.replace('/bookshelf')
     },
     async authenticateToken() {
+      this.isLoginRequired = false
       if (!this.networkConnected) return
       if (!this.serverConfig.token) {
+        this.isLoginRequired = true
         this.error = 'No token'
         return
       }
@@ -922,6 +929,7 @@ export default {
       }
       const authRes = await this.$nativeHttp.post(`${this.serverConfig.address}/api/authorize`, null, nativeHttpOptions).catch((error) => {
         console.error('[ServerConnectForm] Server auth failed', error)
+        this.isLoginRequired = !!error.isAuthRejected
         const errorMsg = error.message || error
         this.error = 'Failed to authorize'
         if (typeof errorMsg === 'string') {
