@@ -206,8 +206,8 @@ class ApiClient {
                 
             case .failure(let error):
                 AbsLogger.error(message: "handleTokenRefresh: Refresh request failed for server \(serverConfig.name): \(error)")
-                let status = response.response?.statusCode
-                if status == 401 || status == 403 { handleRefreshFailure() }
+                // The server only rejects refresh tokens with 401. Anything else comes from a proxy or a server that is not ready
+                if response.response?.statusCode == 401 { handleRefreshFailure() }
                 callback?(nil)
             }
         }
@@ -280,14 +280,12 @@ class ApiClient {
             if let statusCode = response.response?.statusCode, (200...299).contains(statusCode) {
                 // Check if response has data
                 if let data = response.data, !data.isEmpty {
-                    // If it is a string return nil (e.g. express returns OK for 200 status codes)
-                    if let responseString = String(data: data, encoding: .utf8) {
-                        AbsLogger.info(message: "retryOriginalRequest: Got string response '\(responseString)'")
+                    // Express returns the string OK for 200 status codes
+                    if String(data: data, encoding: .utf8) == "OK" {
                         callback?(nil)
                         return
                     }
                     
-                    // If not a string, try JSON
                     do {
                         let decodedObject = try JSONDecoder().decode(decodable, from: data)
                         callback?(decodedObject)
