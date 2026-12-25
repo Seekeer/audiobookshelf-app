@@ -46,6 +46,9 @@ class ApiHandler(var ctx:Context) {
 
   private var defaultClient = OkHttpClient()
   private var pingClient = OkHttpClient.Builder().callTimeout(3, TimeUnit.SECONDS).build()
+  // The server replaces the refresh token on every refresh and only accepts the old one for a short time after.
+  // Giving up on a slow response loses the new refresh token, so wait longer than for other requests.
+  private var refreshClient = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
   private var jacksonMapper = jacksonObjectMapper().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS.mappedFeature())
   private var secureStorage = SecureStorage(ctx)
 
@@ -61,7 +64,7 @@ class ApiHandler(var ctx:Context) {
       val request = Request.Builder()
         .url("${address}$endpoint").addHeader("Authorization", "Bearer $token")
         .build()
-      makeRequest(request, httpClient, cb)
+      makeRequest(request, httpClient, config?.id ?: DeviceManager.serverConnectionConfigId, cb)
     } catch(e: Exception) {
       e.printStackTrace()
       val jsobj = JSObject()
@@ -81,7 +84,7 @@ class ApiHandler(var ctx:Context) {
       val request = Request.Builder().post(requestBody)
         .url(requestUrl).addHeader("Authorization", "Bearer ${token}")
         .build()
-      makeRequest(request, null, cb)
+      makeRequest(request, null, config?.id ?: DeviceManager.serverConnectionConfigId, cb)
     } catch(e: Exception) {
       e.printStackTrace()
       val jsobj = JSObject()
@@ -97,7 +100,7 @@ class ApiHandler(var ctx:Context) {
       val request = Request.Builder().patch(requestBody)
         .url("${DeviceManager.serverAddress}$endpoint").addHeader("Authorization", "Bearer ${DeviceManager.token}")
         .build()
-      makeRequest(request, null, cb)
+      makeRequest(request, null, DeviceManager.serverConnectionConfigId, cb)
     } catch(e: Exception) {
       e.printStackTrace()
       val jsobj = JSObject()
@@ -106,7 +109,8 @@ class ApiHandler(var ctx:Context) {
     }
   }
 
-  private fun makeRequest(request:Request, httpClient:OkHttpClient?, cb: (JSObject) -> Unit) {
+  /** @param serverConnectionConfigId server the request is for, which is not always the current one */
+  private fun makeRequest(request:Request, httpClient:OkHttpClient?, serverConnectionConfigId:String, cb: (JSObject) -> Unit) {
     val client = httpClient ?: defaultClient
 
     client.newCall(request).enqueue(object : Callback {
@@ -124,7 +128,7 @@ class ApiHandler(var ctx:Context) {
           if (it.code == 401) {
             // Handle 401 Unauthorized by attempting token refresh
             AbsLogger.info(tag, "makeRequest: 401 Unauthorized for request to \"${request.url}\" - attempt token refresh")
-            handleTokenRefresh(request, httpClient, cb)
+            handleTokenRefresh(request, httpClient, serverConnectionConfigId, cb)
             return
           }
 
@@ -163,7 +167,7 @@ class ApiHandler(var ctx:Context) {
   /**
    * Handles token refresh when a 401 Unauthorized response is received
    * This function will:
-   * 1. Get the refresh token from secure storage for the current server connection
+   * 1. Get the refresh token from secure storage for the server connection of the request
    * 2. Make a request to /auth/refresh endpoint with the refresh token
    * 3. Update the stored tokens with the new access token
    * 4. Retry the original request with the new access token
@@ -171,11 +175,11 @@ class ApiHandler(var ctx:Context) {
    *
    * @param originalRequest The original request that failed with 401
    * @param httpClient The HTTP client to use for the request
+   * @param serverConnectionConfigId The server connection the request was made for
    * @param callback The callback to return the response
    */
-  private fun handleTokenRefresh(originalRequest: Request, httpClient: OkHttpClient?, callback: (JSObject) -> Unit) {
-    val serverConnectionConfigId = DeviceManager.serverConnectionConfigId
-    refreshAuthTokens(serverConnectionConfigId, httpClient) { result ->
+  private fun handleTokenRefresh(originalRequest: Request, httpClient: OkHttpClient?, serverConnectionConfigId: String, callback: (JSObject) -> Unit) {
+    refreshAuthTokens(serverConnectionConfigId) { result ->
       if (result is RefreshResult.Success) {
         retryOriginalRequest(originalRequest, result.accessToken, httpClient, callback)
       } else {
@@ -195,15 +199,32 @@ class ApiHandler(var ctx:Context) {
   }
 
   /** Refreshes tokens for a specific saved server, including downloads queued while another server is active. */
-  fun refreshAuthTokens(
+  fun refreshAuthTokens(serverConnectionConfigId: String, onResult: (RefreshResult) -> Unit) {
+    refreshAuthTokens(serverConnectionConfigId, null, onResult)
+  }
+
+  /** @param rejectedRefreshToken Refresh token that the server already rejected */
+  private fun refreshAuthTokens(
           serverConnectionConfigId: String,
-          httpClient: OkHttpClient? = null,
+          rejectedRefreshToken: String?,
           onResult: (RefreshResult) -> Unit
   ) {
     val config = DeviceManager.getServerConnectionConfig(serverConnectionConfigId)
-    val refreshToken = secureStorage.getRefreshToken(serverConnectionConfigId)
-    if (config == null || refreshToken.isNullOrEmpty()) {
-      AbsLogger.error(tag, "No refresh token or server configuration for $serverConnectionConfigId")
+    if (config == null) {
+      // No server connection anymore, e.g. closing a playback session after disconnecting. There is no session to clear
+      AbsLogger.error(tag, "No server configuration for \"$serverConnectionConfigId\"")
+      onResult(RefreshResult.Rejected)
+      return
+    }
+    val refreshToken = try {
+      secureStorage.getRefreshToken(serverConnectionConfigId)
+    } catch (e: SecureStorage.UnreadableTokenException) {
+      AbsLogger.error(tag, "Could not read refresh token for ${config.name}: ${e.cause?.message}")
+      onResult(RefreshResult.Transient)
+      return
+    }
+    if (refreshToken.isNullOrEmpty() || refreshToken == rejectedRefreshToken) {
+      AbsLogger.error(tag, "No valid refresh token for ${config.name}")
       handleRefreshRejected(serverConnectionConfigId)
       onResult(RefreshResult.Rejected)
       return
@@ -220,7 +241,7 @@ class ApiHandler(var ctx:Context) {
       onResult(RefreshResult.Transient)
       return
     }
-    (httpClient ?: defaultClient).newCall(request).enqueue(object : Callback {
+    refreshClient.newCall(request).enqueue(object : Callback {
       override fun onFailure(call: Call, e: IOException) {
         AbsLogger.error(tag, "Token refresh failed for ${config.name}: ${e.message}")
         onResult(RefreshResult.Transient)
@@ -230,8 +251,14 @@ class ApiHandler(var ctx:Context) {
         response.use {
           if (!it.isSuccessful) {
             AbsLogger.error(tag, "Token refresh returned ${it.code} for ${config.name}")
-            if (it.code != 401 && it.code != 403) {
+            // The server only rejects refresh tokens with 401. Anything else comes from a proxy or a server that is not ready
+            if (it.code != 401) {
               onResult(RefreshResult.Transient)
+              return
+            }
+            if (rejectedRefreshToken == null) {
+              // The webview refreshes tokens too. If it just replaced the refresh token then use the new one
+              refreshAuthTokens(serverConnectionConfigId, refreshToken, onResult)
               return
             }
             handleRefreshRejected(serverConnectionConfigId)

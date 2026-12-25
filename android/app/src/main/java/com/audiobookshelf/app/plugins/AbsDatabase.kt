@@ -207,7 +207,13 @@ class AbsDatabase : Plugin() {
     val serverConnectionConfigId = call.getString("serverConnectionConfigId", "").toString()
 
     GlobalScope.launch(Dispatchers.IO) {
-      val refreshToken = secureStorage.getRefreshToken(serverConnectionConfigId)
+      val refreshToken = try {
+        secureStorage.getRefreshToken(serverConnectionConfigId)
+      } catch (e: SecureStorage.UnreadableTokenException) {
+        // Resolving without a token would log the user out
+        call.reject(e.message, e)
+        return@launch
+      }
       if (refreshToken != null) {
         val result = JSObject()
         result.put("refreshToken", refreshToken)
